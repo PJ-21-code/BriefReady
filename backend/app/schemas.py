@@ -1,4 +1,5 @@
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -76,3 +77,54 @@ class ReviewResponse(BaseModel):
     mode: ReviewMode
     items: list[ReviewItem]
     questions: list[ReviewQuestion]
+
+
+class AuthCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=8, max_length=200)
+
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Username must be at least 2 characters.")
+        return cleaned
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    username: str
+
+
+class ProjectPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(..., min_length=1, max_length=200)
+    request_text: str = Field(..., max_length=5000)
+    data: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Title cannot be blank.")
+        return cleaned
+
+
+class ProjectSummary(BaseModel):
+    id: int
+    title: str
+    updated_at: datetime
+
+
+class ProjectResponse(BaseModel):
+    id: int
+    title: str
+    request_text: str
+    data: dict[str, Any]
+    updated_at: datetime

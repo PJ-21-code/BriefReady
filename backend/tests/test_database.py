@@ -54,7 +54,7 @@ def test_schema_stores_no_request_text_or_ips(tmp_path: Path) -> None:
 
     inspector = inspect(eng)
     table_names = set(inspector.get_table_names())
-    assert table_names == {"vague_terms", "checklist_items", "review_stats"}
+    assert table_names == {"vague_terms", "checklist_items", "review_stats", "users", "projects"}
 
     review_stat_cols = {c["name"] for c in inspector.get_columns("review_stats")}
     assert review_stat_cols == {

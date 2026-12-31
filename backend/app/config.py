@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-2.5-flash"
     database_url: str = "sqlite:///./briefready.db"
     allowed_origins: str = "http://localhost:5173"
+    secret_key: str = ""
+    jwt_expire_minutes: int = 120
 
     @property
     def normalized_database_url(self) -> str:
