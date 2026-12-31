@@ -2,7 +2,7 @@
 
 BriefReady turns one pasted client request (from email or chat) into a verified review, an editable project brief, a deliverables checklist, and prioritized questions for the client — with simple username/password accounts for saving work, and no third-party integrations.
 
-## Demo 
+## Demo Video
 [![Watch the BriefReady demo](https://img.youtube.com/vi/cEwpgDogWRI/hqdefault.jpg)](https://youtu.be/cEwpgDogWRI)
 
 ## Core Rules
