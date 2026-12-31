@@ -1,6 +1,6 @@
 # BriefReady
 
-BriefReady turns one pasted client request (from email or chat) into a verified review, an editable project brief, a deliverables checklist, and prioritized questions for the client — with no login and no third-party integrations.
+BriefReady turns one pasted client request (from email or chat) into a verified review, an editable project brief, a deliverables checklist, and prioritized questions for the client — with simple username/password accounts for saving work, and no third-party integrations.
 
 ## Core Rules
 
@@ -11,13 +11,17 @@ BriefReady turns one pasted client request (from email or chat) into a verified 
 5. Points confirmed or added by hand in the UI are shown separately as **"Confirmed by user"**.
 6. Pasted request text is treated strictly as untrusted data, never as instructions to the model.
 
-## Privacy
+## Accounts, Data Storage & Privacy
 
-- BriefReady keeps your pasted request and edits in React state only (no `localStorage`, no `sessionStorage`).
-- The database stores **reference tables** (`vague_terms`, `checklist_items`) and **anonymous counts only** (`review_stats`: timestamp, confirmed/unclear/missing counts, and `ai` or `rules` mode).
-- Request text, quotes, briefs, names, and IP addresses are never written to the database, logs, or error responses.
-- Rate limiting (`slowapi`, 20 requests/minute per IP on `POST /api/review`) operates in memory only.
-- Paste notice reminder: pasted text is sent to the configured AI service (Gemini) when `GEMINI_API_KEY` is set. Remove names, phone numbers, and passwords first.
+- **Accounts:** Register or log in with a username (unique ignoring case) and password (minimum 8 characters, hashed with **argon2**). Sessions use an expiring HS256 **JWT** signed with `SECRET_KEY`, stored in browser `sessionStorage` and cleared on logout. **Passwords cannot be recovered if forgotten.**
+- **Saved work:** Logged-in users can view **My projects**, create/open/delete projects, and save automatically after each review or via the **Save** button. Every project query filters by the logged-in user's ID.
+- **Database tables:**
+  - `users`: display username, case-folded unique username, argon2 `password_hash`, and `created_at`.
+  - `projects`: `user_id`, `title`, `request_text`, `data` JSON (`mode`, `items`, `brief`, `checklist`, `questions`), and `updated_at`.
+  - `vague_terms` and `checklist_items`: seeded reference rules.
+  - `review_stats`: anonymous aggregate counts per review (`confirmed_count`, `unclear_count`, `missing_count`, `mode`).
+- **Logging & rate limits:** Passwords, request text, and secrets are never logged or echoed in validation errors. `slowapi` rate-limits register/login (`10/min`) and `POST /api/review` (`20/min`) in memory only.
+- **AI notice:** Pasted text is sent to the configured AI service (Gemini) when `GEMINI_API_KEY` is set. Remove names, phone numbers, and passwords first.
 
 ## Architecture Diagrams
 
@@ -26,24 +30,27 @@ BriefReady turns one pasted client request (from email or chat) into a verified 
 ```mermaid
 flowchart LR
     U["User (Desktop or Phone)"] --> FE["React + Vite Frontend (Vercel / localhost:5173)"]
-    subgraph FrontendState["In-Memory React State Only"]
-        S1["1. Paste"] --> S2["2. Review"] --> S3["3. Edit"] --> S4["4. Send"]
+    subgraph FrontendState["Frontend Screens (JWT in sessionStorage)"]
+        S0["Login / Register"] --> SP["My projects"] --> S1["1. Paste"] --> S2["2. Review"] --> S3["3. Edit"] --> S4["4. Send"]
     end
     FE --- FrontendState
 
-    FE -- "POST /api/review (JSON text)" --> API["FastAPI Backend (Render / localhost:8000)"]
+    FE -- "Bearer JWT + JSON (/api/auth, /api/projects, /api/review)" --> API["FastAPI Backend (Render / localhost:8000)"]
     subgraph Guardrails["API Guardrails"]
         CORS["CORS (ALLOWED_ORIGINS)"]
-        RL["slowapi Rate Limit (20/min, in-memory)"]
+        RL["slowapi Rate Limit (auth 10/min, review 20/min)"]
+        AUTH["argon2 + Expiring JWT (SECRET_KEY)"]
         ERR["Sanitized 422 / 500 Errors (no text echo)"]
     end
     API --- Guardrails
 
-    API -- "Structured JSON request" --> AI["Google Gemini API (google-genai / gemini-helium)"]
+    API -- "Structured JSON request" --> AI["Google Gemini API (google-genai / gemini-2.5-flash)"]
     AI -- "Extracted items or error" --> PIPE["Quote Checker & Rules Engine"]
-    API -- "Read rules & write counts only" --> DB["SQLAlchemy + psycopg (SQLite dev / PostgreSQL Render)"]
+    API -- "SQLAlchemy + psycopg" --> DB["SQLite dev / PostgreSQL Render"]
 
-    subgraph Tables["Stored Data (No Text, Quotes, or IPs)"]
+    subgraph Tables["Database Tables"]
+        T0["users"]
+        T0P["projects"]
         T1["vague_terms"]
         T2["checklist_items"]
         T3["review_stats"]
@@ -115,10 +122,29 @@ sequenceDiagram
     FE-->>User: Display original text beside labelled points
 ```
 
-### 4. Database Schema (No Personal Data or Request Text)
+### 4. Database Schema
 
 ```mermaid
 erDiagram
+    users ||--o{ projects : owns
+
+    users {
+        int id PK
+        string username "Display username"
+        string username_lower UK "Case-insensitive unique key"
+        string password_hash "argon2 hash"
+        datetime created_at "UTC timestamp"
+    }
+
+    projects {
+        int id PK
+        int user_id FK "Owner (CASCADE delete)"
+        string title
+        text request_text "Saved pasted request"
+        json data "mode, items, brief, checklist, questions"
+        datetime updated_at "UTC timestamp"
+    }
+
     vague_terms {
         int id PK
         string term UK "e.g. modern, quickly, ASAP, etc."
@@ -144,17 +170,26 @@ erDiagram
     }
 ```
 
-### 5. Frontend User Workflow (Session in React State Only)
+### 5. Frontend User Workflow (JWT in `sessionStorage`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Paste
-    Paste --> Review : Valid request reviewed
+    [*] --> Auth
+    Auth : Login or Register (username + 8+ char password)
+    Auth : Notice - requests are saved, passwords cannot be recovered
+    Auth --> Projects : Authenticated (JWT saved in sessionStorage)
+    Projects --> Paste : New project
+    Projects --> Review : Open saved project
+    Paste --> Review : Valid request reviewed & auto-saved
     Review --> Paste : New request
     Review --> Edit : Edit brief & checklist
     Edit --> Review : Back to review
     Edit --> Send : Review questions
     Send --> Edit : Back to edit
+    Projects --> Auth : Log out
+    Review --> Projects : My projects
+    Edit --> Projects : My projects
+    Send --> Projects : My projects
 
     state Review {
         [*] --> Highlight
@@ -187,11 +222,11 @@ BriefReady/
     requirements.txt
     app/
       main.py, config.py, database.py, models.py, schemas.py, seed.py
-      services/ extractor.py, quote_checker.py, rules.py
+      services/ auth.py, extractor.py, quote_checker.py, rules.py
     scripts/ eval_accuracy.py
     tests/
       sample_requests.json
-      test_health.py, test_database.py, test_rules.py, test_review_api.py
+      test_auth_projects.py, test_health.py, test_database.py, test_rules.py, test_review_api.py
   frontend/
     .env.example
     package.json
@@ -199,7 +234,7 @@ BriefReady/
     vite.config.js
     src/
       api.js, App.jsx, styles.css
-      components/ PasteScreen.jsx, ReviewScreen.jsx, EditScreen.jsx, SendScreen.jsx, StatusBadge.jsx
+      components/ AuthScreen.jsx, ProjectsScreen.jsx, PasteScreen.jsx, ReviewScreen.jsx, EditScreen.jsx, SendScreen.jsx, StatusBadge.jsx
       utils/ format.js
 ```
 
@@ -225,12 +260,14 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `backend/.env` and paste your own `GEMINI_API_KEY` (never commit `backend/.env`):
+Edit `backend/.env` and paste your own `GEMINI_API_KEY` and a random `SECRET_KEY` (never commit `backend/.env`):
 ```env
 GEMINI_API_KEY=your-key-here
-GEMINI_MODEL=gemini-helium
+GEMINI_MODEL=gemini-2.5-flash
 DATABASE_URL=sqlite:///./briefready.db
 ALLOWED_ORIGINS=http://localhost:5173
+SECRET_KEY=replace-with-long-random-secret
+JWT_EXPIRE_MINUTES=120
 ```
 
 Start the API (creates tables and idempotently seeds `vague_terms` and `checklist_items` on startup):
@@ -288,7 +325,7 @@ flowchart LR
     subgraph SameRegion["Same Render Region"]
         RenderAPI -- "Internal DATABASE_URL" --> RenderDB["Render PostgreSQL (free tier, expires after 30 days)"]
     end
-    RenderAPI -- "GEMINI_API_KEY" --> Gemini["Google Gemini API (gemini-helium)"]
+    RenderAPI -- "GEMINI_API_KEY" --> Gemini["Google Gemini API (gemini-2.5-flash)"]
 ```
 
 ### Backend & PostgreSQL on Render
@@ -300,7 +337,9 @@ flowchart LR
 3. In the Render Web Service's **Environment** settings, set (never commit these values):
    - `DATABASE_URL` = the PostgreSQL **Internal Database URL** (BriefReady automatically converts `postgresql://` to `postgresql+psycopg://` and enables `pool_pre_ping`)
    - `GEMINI_API_KEY` = your Google Gemini API key
-   - `GEMINI_MODEL` = `gemini-helium`
+   - `GEMINI_MODEL` = `gemini-2.5-flash` (or `gemini-helium`)
+   - `SECRET_KEY` = a long random secret used to sign JWTs
+   - `JWT_EXPIRE_MINUTES` = `120` (optional, default `120`)
    - `ALLOWED_ORIGINS` = your Vercel frontend URL (e.g. `https://your-app.vercel.app`)
 4. Tables and seed data are created automatically on startup and are safe to re-run on restarts.
 
@@ -315,8 +354,9 @@ flowchart LR
 
 - **Render free tier:** The free PostgreSQL database **expires 30 days after creation**, and the free backend **sleeps when idle** (the first request after idling can take 30–60 seconds to wake up).
 - **Rules-only fallback:** Without a valid Gemini API key (or during timeouts/quota limits), BriefReady detects seeded vague terms and missing checklist items only and labels nothing `Confirmed`.
-- **Single-request, in-memory sessions:** No accounts, saved briefs, email/chat integrations, or multi-message threads. Refreshing the browser clears the current session.
+- **Accounts & recovery:** Passwords cannot be recovered if forgotten. Delete-account and project rename are not implemented yet.
+- **Session storage:** The JWT token is kept in `sessionStorage`, so closing the browser tab logs you out (saved projects remain in the database).
+- **Single-request reviews:** No email/chat integrations or multi-message threads.
 - **Input limit:** Requests must be between 10 and 5,000 characters.
-- **Live AI accuracy:** `backend/scripts/eval_accuracy.py` has not been run here because no `GEMINI_API_KEY` is configured in the workspace.
 - **Concrete-date heuristic:** Checklist coverage checks that vague timing words (`quickly`, `ASAP`, `soon`, `fast`) without concrete date indicators never mark `deadline` as covered; unusual phrasing in dates may still warrant human review.
 - **Before committing:** Always run `git status` and confirm `.env`, `.venv/`, `*.db`, `dist/`, and `node_modules/` are not listed.
