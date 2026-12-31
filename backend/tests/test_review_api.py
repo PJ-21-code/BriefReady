@@ -7,13 +7,18 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import Settings
+from app.config import BACKEND_DIR, ENV_FILE, Settings
 from app.database import build_engine, get_db
 from app.main import app, limiter
 from app.models import ReviewStat
 from app.schemas import ExtractedItem
 from app.seed import init_db
-from app.services.extractor import ExtractionOutcome, SYSTEM_INSTRUCTION, build_user_prompt
+from app.services.extractor import (
+    ExtractionOutcome,
+    SYSTEM_INSTRUCTION,
+    build_user_prompt,
+    extract_items,
+)
 
 DEMO_TEXT = (
     "Build a modern website quickly for our bakery. "
@@ -249,3 +254,37 @@ def test_rate_limit_returns_429(isolated_env) -> None:
         ]
     assert statuses[:20] == [200] * 20
     assert statuses[20] == 429
+
+
+def test_env_file_resolves_to_backend_dir() -> None:
+    assert ENV_FILE == BACKEND_DIR / ".env"
+    assert ENV_FILE.is_absolute()
+    assert BACKEND_DIR.name == "backend"
+
+
+def test_fallback_logs_type_status_message_without_leaking_secrets(caplog) -> None:
+    class FakeAPIError(Exception):
+        def __init__(self, code: int, message: str) -> None:
+            super().__init__(message)
+            self.code = code
+            self.message = message
+
+    fake_key = "SUPER_SECRET_FAKE_KEY_XYZ"
+    secret_text = "PRIVATE_CLIENT_REQUEST_LINE_12345"
+    err = FakeAPIError(
+        504,
+        f"Deadline expired for {fake_key} while reading {secret_text}",
+    )
+
+    with caplog.at_level("WARNING", logger="app.services.extractor"):
+        with patch("app.services.extractor._call_gemini", side_effect=err):
+            outcome = extract_items(secret_text, api_key=fake_key, model="gemini-helium")
+
+    assert outcome.mode == "rules"
+    assert outcome.items == []
+    log_output = caplog.text
+    assert "type=FakeAPIError" in log_output
+    assert "status=504" in log_output
+    assert "Deadline expired" in log_output
+    assert fake_key not in log_output
+    assert secret_text not in log_output
