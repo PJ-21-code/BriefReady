@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     )
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-helium"
+    gemini_model: str = "gemini-2.5-flash"
     database_url: str = "sqlite:///./briefready.db"
     allowed_origins: str = "http://localhost:5173"
 
