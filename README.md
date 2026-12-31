@@ -19,6 +19,163 @@ BriefReady turns one pasted client request (from email or chat) into a verified 
 - Rate limiting (`slowapi`, 20 requests/minute per IP on `POST /api/review`) operates in memory only.
 - Paste notice reminder: pasted text is sent to the configured AI service (Gemini) when `GEMINI_API_KEY` is set. Remove names, phone numbers, and passwords first.
 
+## Architecture Diagrams
+
+### 1. End-to-End System Architecture
+
+```mermaid
+flowchart LR
+    U["User (Desktop or Phone)"] --> FE["React + Vite Frontend (Vercel / localhost:5173)"]
+    subgraph FrontendState["In-Memory React State Only"]
+        S1["1. Paste"] --> S2["2. Review"] --> S3["3. Edit"] --> S4["4. Send"]
+    end
+    FE --- FrontendState
+
+    FE -- "POST /api/review (JSON text)" --> API["FastAPI Backend (Render / localhost:8000)"]
+    subgraph Guardrails["API Guardrails"]
+        CORS["CORS (ALLOWED_ORIGINS)"]
+        RL["slowapi Rate Limit (20/min, in-memory)"]
+        ERR["Sanitized 422 / 500 Errors (no text echo)"]
+    end
+    API --- Guardrails
+
+    API -- "Structured JSON request" --> AI["Google Gemini API (google-genai / gemini-helium)"]
+    AI -- "Extracted items or error" --> PIPE["Quote Checker & Rules Engine"]
+    API -- "Read rules & write counts only" --> DB["SQLAlchemy + psycopg (SQLite dev / PostgreSQL Render)"]
+
+    subgraph Tables["Stored Data (No Text, Quotes, or IPs)"]
+        T1["vague_terms"]
+        T2["checklist_items"]
+        T3["review_stats"]
+    end
+    DB --- Tables
+```
+
+### 2. Review Pipeline & Hard Rules (`POST /api/review`)
+
+```mermaid
+flowchart TD
+    IN["Incoming text (10-5000 chars)"] --> VAL{"ReviewRequest validation"}
+    VAL -- "Invalid / blank / too long" --> E422["Return 422 (strip Pydantic input field)"]
+    VAL -- "Valid" --> KEY{"GEMINI_API_KEY configured?"}
+
+    KEY -- "No" --> RULES_ONLY["mode = rules (no AI items)"]
+    KEY -- "Yes" --> CALL["Call Gemini with client_request data tags & anti-injection system prompt"]
+
+    CALL -- "Timeout / quota / bad JSON" --> RULES_ONLY
+    CALL -- "Valid JSON" --> PVAL["Pydantic ExtractionResult validation"]
+    PVAL -- "ValidationError" --> RULES_ONLY
+    PVAL -- "OK (mode = ai)" --> QC["Quote Checker: verify exact substring & compute start/end"]
+
+    QC -- "Empty or invented quote" --> DROP["DROP item (never keep without real quote)"]
+    QC -- "Verified quote" --> VAGUE["Whole-word case-insensitive vague-term match"]
+    RULES_ONLY --> VAGUE
+
+    VAGUE --> GUARD["Deadline guard: vague timing words ('quickly', 'ASAP', 'soon', 'fast') cannot cover deadline"]
+    GUARD --> DOWN["Downgrade vague 'Confirmed' items to 'Unclear'"]
+    DOWN --> CHECK["Checklist coverage (10 seeded items)"]
+    CHECK -- "Not covered by verified Confirmed item" --> MISS["Emit Missing: 'To be confirmed'"]
+    CHECK -- "Covered" --> QGEN["Build & rank questions (price & deadline first; 'Other' always allowed)"]
+    MISS --> QGEN
+
+    QGEN --> STAT["Insert anonymous counts only into review_stats"]
+    STAT --> OUT["Return mode, items, questions"]
+```
+
+### 3. Request Sequence (AI Mode vs. Rules Fallback)
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant FE as Frontend (React)
+    participant API as FastAPI (/api/review)
+    participant AI as Gemini API
+    participant DB as Database (SQLite/Postgres)
+
+    User->>FE: Paste request & click "Review request"
+    FE->>API: POST /api/review { text }
+    API->>DB: SELECT vague_terms, checklist_items
+    DB-->>API: Reference rules
+
+    alt GEMINI_API_KEY set & call succeeds
+        API->>AI: generate_content(data tags, schema)
+        AI-->>API: Structured JSON items
+        API->>API: Verify quotes, match vague terms, check checklist
+        Note over API: mode = "ai"
+    else No key, timeout, quota, or bad JSON
+        API->>API: Match vague terms & missing checklist only
+        Note over API: mode = "rules"
+    end
+
+    API->>DB: INSERT review_stats (counts + mode only)
+    API-->>FE: { mode, items, questions }
+    alt mode == "rules"
+        FE-->>User: Show "AI extraction was unavailable" banner
+    end
+    FE-->>User: Display original text beside labelled points
+```
+
+### 4. Database Schema (No Personal Data or Request Text)
+
+```mermaid
+erDiagram
+    vague_terms {
+        int id PK
+        string term UK "e.g. modern, quickly, ASAP, etc."
+        string question "Clarifying multiple-choice prompt"
+        json options "Choices (UI/rules always allow Other)"
+    }
+
+    checklist_items {
+        int id PK
+        string key UK "deadline, budget, pages, features..."
+        string label "Human-readable name"
+        string question "Follow-up question if missing"
+        int priority "1 = highest price/deadline impact"
+    }
+
+    review_stats {
+        int id PK
+        datetime created_at "UTC timestamp"
+        int confirmed_count
+        int unclear_count
+        int missing_count
+        string mode "ai or rules"
+    }
+```
+
+### 5. Frontend User Workflow (Session in React State Only)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Paste
+    Paste --> Review : Valid request reviewed
+    Review --> Paste : New request
+    Review --> Edit : Edit brief & checklist
+    Edit --> Review : Back to review
+    Edit --> Send : Review questions
+    Send --> Edit : Back to edit
+
+    state Review {
+        [*] --> Highlight
+        Highlight : Click point to highlight quote (start to end)
+        Highlight : Filter All / Confirmed / Unclear / Missing / Confirmed by user
+    }
+
+    state Edit {
+        [*] --> Separate
+        Separate : Quoted Confirmed feeds brief & checklist
+        Separate : Manual edits labelled Confirmed by user
+        Separate : Unknown fields read To be confirmed
+    }
+
+    state Send {
+        [*] --> Share
+        Share : Top 5 questions shown + expand rest
+        Share : Copy brief & Copy questions (with fallback)
+    }
+```
+
 ## Project Structure
 
 ```text
@@ -123,6 +280,16 @@ cd backend
 ```
 
 ## Deployment (Render + Vercel)
+
+```mermaid
+flowchart LR
+    Browser["User Browser"] --> Vercel["Vercel (Static Frontend: frontend/dist)"]
+    Vercel -- "VITE_API_URL" --> RenderAPI["Render Web Service (FastAPI, free tier, sleeps when idle)"]
+    subgraph SameRegion["Same Render Region"]
+        RenderAPI -- "Internal DATABASE_URL" --> RenderDB["Render PostgreSQL (free tier, expires after 30 days)"]
+    end
+    RenderAPI -- "GEMINI_API_KEY" --> Gemini["Google Gemini API (gemini-helium)"]
+```
 
 ### Backend & PostgreSQL on Render
 1. Create a **Render free PostgreSQL** database.
